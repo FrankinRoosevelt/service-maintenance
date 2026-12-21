@@ -36,7 +36,7 @@ jobs:
           OBSD_PASSWORD: ${{ secrets.OBSD_PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: xvfb-run -a python check_service.py
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" python check_service.py
       - name: Fallback failure notice
         if: always() && failure()
         env:
