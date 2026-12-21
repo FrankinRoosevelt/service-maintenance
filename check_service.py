@@ -200,22 +200,46 @@ def click_turnstile(sb) -> bool:
     return False
 
 
-def solve_turnstile(sb, timeout=90, first_wait=8) -> bool:
-    if turnstile_token(sb):
-        return True
-    deadline = time.time() + timeout
-    next_click = time.time() + first_wait
-    clicks = 0
+def _wait_token(sb, secs=10) -> bool:
+    deadline = time.time() + secs
     while time.time() < deadline:
         if turnstile_token(sb):
-            print("✅ Turnstile 已通过(已获取 token)")
             return True
-        if time.time() >= next_click:
-            clicks += 1
-            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
-            click_turnstile(sb)
-            next_click = time.time() + 10 + random.uniform(0, 3)
-        time.sleep(2)
+        time.sleep(1)
+    return bool(turnstile_token(sb))
+
+
+def solve_turnstile(sb, timeout=120, first_wait=6) -> bool:
+    if turnstile_token(sb):
+        return True
+    time.sleep(first_wait)
+    if turnstile_token(sb):
+        print("✅ Turnstile 已通过(已获取 token)")
+        return True
+    # 依次试官方方法与坐标点击,每种后等 token;坐标点击在
+    # GitHub 虚拟机上实测点不中(容器居中/屏幕坐标系差异),
+    # 官方 uc_gui_click_captcha 自己算坐标并断开驱动点击
+    attempts = []
+    for name in ("uc_gui_click_captcha", "solve_captcha",
+                 "uc_gui_handle_captcha"):
+        fn = getattr(sb, name, None)
+        if callable(fn):
+            attempts.append((name, fn))
+    attempts.append(("coords", lambda: click_turnstile(sb)))
+    deadline = time.time() + timeout
+    for name, fn in attempts:
+        if time.time() >= deadline:
+            break
+        print(f"🖱️ 尝试 {name} 过 Turnstile...")
+        try:
+            fn()
+        except Exception as e:
+            print(f"⚠️ {name} 出错: {type(e).__name__}")
+            continue
+        if _wait_token(sb, 12):
+            print(f"✅ Turnstile 已通过({name},已获取 token)")
+            return True
+        print(f"ℹ️ {name} 后未拿到 token")
     ok = bool(turnstile_token(sb))
     print(f"{'✅' if ok else '❌'} Turnstile {'已通过' if ok else '未通过'}")
     return ok
