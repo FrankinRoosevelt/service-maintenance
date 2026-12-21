@@ -115,8 +115,14 @@ return document.querySelector(
 
 TS_COORDS_JS = """
 function findWidget(root) {
-    var els = root.querySelectorAll(
-        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+    // 先找 iframe 本体(真实验证框约 300x65),容器可能宽得多,
+    // 按容器左边缘点会点到空白处
+    var frames = root.querySelectorAll('iframe[src*="challenges.cloudflare.com"]');
+    for (var i = 0; i < frames.length; i++) {
+        var fr = frames[i].getBoundingClientRect();
+        if (fr.width > 50 && fr.height > 20) return frames[i];
+    }
+    var els = root.querySelectorAll('.cf-turnstile, [id*="cf-chl"]');
     for (var i = 0; i < els.length; i++) {
         var r = els[i].getBoundingClientRect();
         if (r.width > 50 && r.height > 20) return els[i];
@@ -144,7 +150,10 @@ var hit = findWidget(document) || boxFromTokenInput();
 if (!hit) return null;
 hit.scrollIntoView({block: 'center'});
 var hr = hit.getBoundingClientRect();
-return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2),
+// 真实验证框约 300 宽;命中宽容器时验证框在容器内居中,
+// 复选框在验证框左起约 30px 处,不能按容器左边缘算
+var inset = hr.width > 320 ? (hr.width - 300) / 2 : 0;
+return {cx: Math.round(hr.x + inset + 30), cy: Math.round(hr.y + hr.height / 2),
         w: Math.round(hr.width), h: Math.round(hr.height),
         iw: window.innerWidth, ih: window.innerHeight};
 """

@@ -282,7 +282,14 @@ def main() -> int:
     if not nodes:
         print("❌ 没有可用的家宽节点")
         return 1
-    nodes = prescreen(nodes)[:MAX_NODES]
+    nodes = prescreen(nodes)
+    # ROUTE_SKIP:跳过排序靠前的 N 台。上一台出口被登录验证拦下时,
+    # 工作流带 skip 重跑换下一台,不死磕同一台
+    skip = int(os.environ.get("ROUTE_SKIP", "0") or 0)
+    if skip:
+        print(f"⏭️ 跳过前 {skip} 台候选(换节点重试)")
+        nodes = nodes[skip:]
+    nodes = nodes[:MAX_NODES]
     if not nodes and not args.dry_run:
         print("❌ 预筛后没有可达的家宽节点,停止本轮(不退回直连)")
         return 1
