@@ -406,7 +406,7 @@ def main():
     headless = os.environ.get("HEADLESS", "false").lower() == "true"
     with SB(uc=True, headless=headless, locale_code="en-US") as sb:
         # 固定窗口 1920x1080:GitHub 虚拟机屏幕与本地不同,
-        # 坐标点击必须在已知尺寸下算,不能靠默认窗口猜
+        # 验证框定位与点击都在已知尺寸下算,不能靠默认窗口猜
         try:
             sb.set_window_size(1920, 1080)
         except Exception:
@@ -487,7 +487,15 @@ def main():
             if wait_turnstile_present(sb, timeout=3) and not turnstile_token(sb):
                 print(f"🛡️ 第 {attempt} 次处理 Renewal 卡片 Turnstile...")
                 handle_turnstile_if_present(sb)
-            clicked = click_button_matching(sb, r"^renew$")
+            # 真鼠标点击优先:实测 text/JS 点击能命中但不提交续期,
+            # 手动真点击 Renew 后直接续期成功(无确认弹窗)
+            try:
+                sb.cdp.gui_click_element('button:contains("Renew")')
+                clicked = "Renew(gui)"
+            except Exception:
+                clicked = ""
+            if not clicked:
+                clicked = click_button_matching(sb, r"^renew$")
             if not clicked:
                 try:
                     sb.click("text=Renew", timeout=3)
@@ -500,6 +508,27 @@ def main():
                     clicked = "Renew(uc)"
                 except Exception:
                     pass
+            if not clicked:
+                # 备用定位(不靠文字):Renewal 卡片里验证框下方
+                # 唯一的实心按钮。特征实测:role=button、无 href、
+                # 未勾验证也可点;同页 Access Panel 是 link 不混淆
+                clicked = js(sb, """
+var cards = document.querySelectorAll('div, section');
+for (var i = 0; i < cards.length; i++) {
+    var t = cards[i].innerText || '';
+    if (t.indexOf('Renewal') === -1 || t.indexOf('Expires on') === -1) continue;
+    var btns = cards[i].querySelectorAll('button');
+    for (var j = 0; j < btns.length; j++) {
+        var r = btns[j].getBoundingClientRect();
+        if (r.width > 0 && r.height > 0 && !btns[j].disabled) {
+            btns[j].scrollIntoView({block: 'center'});
+            btns[j].click();
+            return 'Renew(card-fallback:' + (btns[j].innerText || '').trim() + ')';
+        }
+    }
+}
+return '';
+""", "") or ""
             if clicked:
                 break
             print(f"ℹ️ 第 {attempt} 次 Renew 点击未生效,等 5 秒重试")
@@ -511,8 +540,9 @@ def main():
         sb.wait_for_ready_state_complete()
 
         # ---- 处理确认弹窗 / 账单页 ----
-        # 逐个点 Confirm/Continue/Checkout 类按钮;点之前先查金额,
-        # 出现大于 0 的金额立刻停下,绝不付款。
+        # 逐个点 Confirm/Continue/Checkout 类按钮;点之前先查应付
+        # 金额(带 total/due/pay/invoice 且大于 0)立刻停下,绝不
+        # 付款。页面别处的套餐广告价不算,曾误停过一次。
         confirm_pattern = r"confirm|continue|checkout|complete\s+order|place\s+order|proceed"
         for step in range(1, 7):
             text = page_text(sb)
