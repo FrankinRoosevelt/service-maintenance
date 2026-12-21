@@ -472,12 +472,32 @@ def main():
         print(f"✅ 续期按钮可用: '{renew_text}',开始续期...")
         expiry_before = parse_datetime(expiry_raw)
 
-        # Renewal 卡片里按钮上方有 Turnstile,先过验证再点 Renew
-        if wait_turnstile_present(sb, timeout=5) and not turnstile_token(sb):
-            if not handle_turnstile_if_present(sb):
-                fail("续期失败", "Renewal 卡片 Turnstile 验证未通过", expiry=expiry_raw)
-
-        clicked = click_button_matching(sb, r"^renew$") or click_button_matching(sb, r"renew")
+        # Renewal 卡片里按钮上方有 Turnstile,先过验证再点 Renew。
+        # 实测:登录已通、按钮文字 Renew 找到,但 JS 点击失败——
+        # 多半按钮在卡片验证通过前是禁用态,或 JS click 不触发。
+        # 循环:过卡片验证 -> 多种方式点 -> 没点上等几秒重试
+        clicked = ""
+        for attempt in range(1, 7):
+            if wait_turnstile_present(sb, timeout=3) and not turnstile_token(sb):
+                print(f"🛡️ 第 {attempt} 次处理 Renewal 卡片 Turnstile...")
+                handle_turnstile_if_present(sb)
+            clicked = click_button_matching(sb, r"^renew$")
+            if not clicked:
+                try:
+                    sb.click("text=Renew", timeout=3)
+                    clicked = "Renew(text)"
+                except Exception:
+                    pass
+            if not clicked:
+                try:
+                    sb.uc_click("text=Renew")
+                    clicked = "Renew(uc)"
+                except Exception:
+                    pass
+            if clicked:
+                break
+            print(f"ℹ️ 第 {attempt} 次 Renew 点击未生效,等 5 秒重试")
+            sb.sleep(5)
         if not clicked:
             fail("续期失败", "续期按钮点击失败", expiry=expiry_raw)
         print(f"🖱️ 已点击续期按钮: {clicked}")
