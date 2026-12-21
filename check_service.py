@@ -410,7 +410,15 @@ def main():
             print(f"🕐 可续期时间原文: You can renew from {renew_from_raw}")
 
         # ---- 找续期按钮 ----
-        renew_text = find_button_matching(sb, r"renew")
+        # 实际页面(主人 2026-12-22 04:32 新加坡截图确认):Renewal
+        # 卡片右侧紫色按钮,文字就是 Renew;按钮上方有 Turnstile
+        # 组件,须先过验证再点。页面时间为印度时间(UTC+5:30):
+        # 截图时新加坡 04:32、页面 Generated 2:02 AM,差 2.5 小时。
+        renew_text = find_button_matching(sb, r"^renew$") or find_button_matching(sb, r"renew")
+        if renew_text and re.search(r"renew\s+in|cooldown", renew_text, re.I):
+            print(f"⏳ 续期冷却中(按钮文字: '{renew_text}'),本轮不点击。")
+            print("🏁 脚本执行完毕")
+            return
         if not renew_text:
             print("⏳ 续期窗口未开启:服务页上没有 Renew 按钮,本轮无需续期。")
             print("ℹ️ 阶段结论:窗口未开启不等于续期成功,等窗口开启后再续。")
@@ -420,7 +428,12 @@ def main():
         print(f"✅ 续期按钮可用: '{renew_text}',开始续期...")
         expiry_before = parse_datetime(expiry_raw)
 
-        clicked = click_button_matching(sb, r"renew")
+        # Renewal 卡片里按钮上方有 Turnstile,先过验证再点 Renew
+        if wait_turnstile_present(sb, timeout=5) and not turnstile_token(sb):
+            if not handle_turnstile_if_present(sb):
+                fail("续期失败", "Renewal 卡片 Turnstile 验证未通过", expiry=expiry_raw)
+
+        clicked = click_button_matching(sb, r"^renew$") or click_button_matching(sb, r"renew")
         if not clicked:
             fail("续期失败", "续期按钮点击失败", expiry=expiry_raw)
         print(f"🖱️ 已点击续期按钮: {clicked}")

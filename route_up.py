@@ -4,6 +4,9 @@
 
 思路:拉家宽名单 -> 逐台用官方客户端建 tun 全局路由 ->
 验证出口 IP 真的变了才算通 -> 失败自动换下一台。
+名单优先走环境变量 HOMEIP_URL 指向的带钥匙 txt(每行
+IP:PORT 协议 国家 purity=NN grade=X),TCP 优先、纯净度降序、
+国家 JP>KR>TH>VN;未设置 HOMEIP_URL 时回退无钥匙 yaml 名单。
 全部失败时退出 1,不退回直连(直连过不了登录验证,只会白跑)。
 
 在 GitHub Actions 的 ubuntu 上以 sudo 运行;成功后把客户端 pid
@@ -21,18 +24,23 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections import namedtuple
 
 LIST_URL = "https://cleanip.15yu.kdns.fr/homeip.yaml?proto=tcp&p=80"
 TEMPLATE_URL = "https://cleanip.15yu.kdns.fr/homeip.ovpn?proto=tcp&p=80"
 IP_URL = "https://api.ipify.org"
 AUTH_USER = "vpn"
 AUTH_PASS = "vpn"
-MAX_NODES = 5
+MAX_NODES = 8
 WAIT_SECS = 45
 CONF_PATH = "/tmp/route-client.conf"
 AUTH_PATH = "/tmp/route-auth.txt"
 PID_PATH = "/tmp/route.pid"
 LOG_PATH = "/tmp/route-client.log"
+
+Node = namedtuple("Node", ["server", "port", "proto", "country", "purity"],
+                  defaults=["tcp", "", 0])
+COUNTRY_RANK = {"JP": 0, "KR": 1, "TH": 2, "VN": 3}
 
 
 def mask_ip(ip: str) -> str:
@@ -72,7 +80,7 @@ def exit_ip(timeout: int = 8) -> str:
 
 
 def parse_nodes(yaml_text: str):
-    """从订阅名单里按顺序提取 TCP 节点的 (server, port)。"""
+    """从无钥匙 yaml 订阅名单里按顺序提取 TCP 节点(回退用)。"""
     nodes = []
     server = None
     for line in yaml_text.splitlines():
@@ -82,42 +90,85 @@ def parse_nodes(yaml_text: str):
             continue
         m = re.match(r"\s*port:\s*(\d+)\s*$", line)
         if m and server:
-            node = (server, int(m.group(1)))
+            node = Node(server, int(m.group(1)), "tcp", "", 0)
             if node not in nodes:
                 nodes.append(node)
             server = None
     return nodes
 
 
+def sort_nodes(nodes):
+    """TCP 优先,其次纯净度降序,再按国家 JP>KR>TH>VN(其他靠后)。"""
+    return sorted(nodes, key=lambda n: (
+        0 if n.proto == "tcp" else 1,
+        -n.purity,
+        COUNTRY_RANK.get(n.country.upper(), 9),
+    ))
+
+
+def parse_txt_nodes(txt_text: str):
+    """解析带钥匙 txt 名单:每行 IP:PORT 协议 国家 purity=NN grade=X。
+
+    无 purity 字段时用行号负数当分数(越靠前越干净);解析后按
+    TCP 优先 / 纯净度降序 / 国家 JP>KR>TH>VN 排序。
+    """
+    nodes = []
+    seen = set()
+    for idx, line in enumerate(txt_text.splitlines()):
+        m = re.match(r"\s*(\d{1,3}(?:\.\d{1,3}){3}):(\d+)\s+(\w+)\s+(\w+)", line)
+        if not m:
+            continue
+        server, port, proto, country = m.groups()
+        proto = proto.lower()
+        if proto not in ("tcp", "udp"):
+            continue
+        pm = re.search(r"purity=(\d+)", line)
+        purity = int(pm.group(1)) if pm else -idx
+        key = (server, int(port), proto)
+        if key in seen:
+            continue
+        seen.add(key)
+        nodes.append(Node(server, int(port), proto, country.upper(), purity))
+    return sort_nodes(nodes)
+
+
 def tcp_alive(node) -> bool:
-    server, port = node
+    if node.proto != "tcp":
+        return True  # UDP 不能用 TCP connect 探活,直接保留为兜底候选
     try:
-        with socket.create_connection((server, port), timeout=2):
+        with socket.create_connection((node.server, node.port), timeout=2):
             return True
     except OSError:
         return False
 
 
 def prescreen(nodes):
-    """并发 TCP 探活预筛,保持名单原顺序(已按纯净度排)。"""
+    """并发 TCP 探活预筛(只测 TCP),保持排序后的顺序。"""
     if not nodes:
         return []
-    with ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
-        alive = list(pool.map(tcp_alive, nodes))
-    passed = [n for n, ok in zip(nodes, alive) if ok]
-    print(f"🔎 TCP 预筛:{len(passed)}/{len(nodes)} 台可达")
+    tcp_nodes = [n for n in nodes if n.proto == "tcp"]
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(tcp_nodes)))) as pool:
+        alive = list(pool.map(tcp_alive, tcp_nodes))
+    alive_set = {n for n, ok in zip(tcp_nodes, alive) if ok}
+    passed = [n for n in nodes if n.proto != "tcp" or n in alive_set]
+    print(f"🔎 TCP 预筛:{len(alive_set)}/{len(tcp_nodes)} 台 TCP 可达"
+          f"(另保留 {len(passed) - len(alive_set)} 台 UDP 兜底)")
     return passed
 
 
 def parse_template_remote(conf_text: str):
     m = re.search(r"^remote\s+(\S+)\s+(\d+)", conf_text, re.M)
-    return (m.group(1), int(m.group(2))) if m else None
+    return Node(m.group(1), int(m.group(2)), "tcp", "", 0) if m else None
 
 
-def build_config(template: str, server: str, port: int) -> str:
-    """把模板的 remote 换成目标节点,并补齐全局路由与快速失败设置。"""
+def build_config(template: str, server: str, port: int, proto: str = "tcp") -> str:
+    """把模板的 remote/proto 换成目标节点,并补齐全局路由与快速失败设置。"""
     conf = re.sub(r"^remote\s+\S+\s+\d+.*$", f"remote {server} {port}",
                   template, count=1, flags=re.M)
+    if re.search(r"^proto\s+\S+", conf, re.M):
+        conf = re.sub(r"^proto\s+\S+.*$", f"proto {proto}", conf, count=1, flags=re.M)
+    else:
+        conf += f"\nproto {proto}\n"
     conf = re.sub(r"^auth-user-pass.*$", f"auth-user-pass {AUTH_PATH}",
                   conf, count=1, flags=re.M)
     if "auth-user-pass" not in conf:
@@ -156,13 +207,14 @@ def stop_client():
             pass
 
 
-def try_node(template: str, server: str, port: int, orig_ip: str) -> bool:
+def try_node(template: str, server: str, port: int, orig_ip: str,
+             proto: str = "tcp") -> bool:
     with open(CONF_PATH, "w") as f:
-        f.write(build_config(template, server, port))
+        f.write(build_config(template, server, port, proto))
     with open(AUTH_PATH, "w") as f:
         f.write(f"{AUTH_USER}\n{AUTH_PASS}\n")
     os.chmod(AUTH_PATH, 0o600)
-    print(f"🧭 尝试家宽节点 {mask_ip(server)}:{port},启动客户端...")
+    print(f"🧭 尝试家宽节点 {mask_ip(server)}:{port}/{proto},启动客户端...")
     result = subprocess.run(client_command(), capture_output=True, text=True)
     if result.returncode != 0:
         print(f"❌ 客户端启动失败(rc={result.returncode})")
@@ -207,10 +259,22 @@ def main() -> int:
         return 1
 
     nodes = []
-    try:
-        nodes = parse_nodes(fetch(LIST_URL))
-    except Exception as e:
-        print(f"⚠️ 拉取家宽名单失败({type(e).__name__}),退回模板自带节点")
+    homeip_url = (os.environ.get("HOMEIP_URL") or "").strip()
+    if homeip_url:
+        try:
+            nodes = parse_txt_nodes(fetch(homeip_url))
+            print(f"📋 带钥匙 txt 名单解析到 {len(nodes)} 台"
+                  "(TCP 优先/纯净度降序/JP>KR>TH>VN)")
+        except Exception as e:
+            print(f"⚠️ 拉取带钥匙 txt 名单失败({type(e).__name__}),回退无钥匙 yaml")
+            nodes = []
+    else:
+        print("ℹ️ 未设置 HOMEIP_URL,回退无钥匙 yaml 名单")
+    if not nodes:
+        try:
+            nodes = parse_nodes(fetch(LIST_URL))
+        except Exception as e:
+            print(f"⚠️ 拉取家宽名单失败({type(e).__name__}),退回模板自带节点")
     if not nodes:
         fallback = parse_template_remote(template)
         if fallback:
@@ -222,15 +286,19 @@ def main() -> int:
     if not nodes and not args.dry_run:
         print("❌ 预筛后没有可达的家宽节点,停止本轮(不退回直连)")
         return 1
-    print(f"📋 候选节点 {len(nodes)} 台:"
-          + ", ".join(f"{mask_ip(s)}:{p}" for s, p in nodes))
+    print(f"📋 候选节点 {len(nodes)} 台(逐台试,最多 {MAX_NODES} 台):"
+          + ", ".join(
+              f"{mask_ip(n.server)}:{n.port}/{n.proto}"
+              + (f" {n.country}" if n.country else "")
+              + (f" purity={n.purity}" if n.purity > 0 else "")
+              for n in nodes))
 
     if args.dry_run:
         if not nodes:
             print("🔎 dry-run:预筛无可达节点,真实运行会在此退出 1")
             return 0
-        server, port = nodes[0]
-        conf = build_config(template, server, port)
+        first = nodes[0]
+        conf = build_config(template, first.server, first.port, first.proto)
         print("🔎 dry-run:将写入的配置关键行:")
         for line in conf.splitlines():
             if re.match(r"(remote |auth-user-pass|redirect-gateway|"
@@ -241,9 +309,9 @@ def main() -> int:
         print("🔎 dry-run 完成,未建隧道")
         return 0
 
-    for idx, (server, port) in enumerate(nodes, 1):
+    for idx, node in enumerate(nodes, 1):
         print(f"—— 第 {idx}/{len(nodes)} 台 ——")
-        if try_node(template, server, port, orig_ip):
+        if try_node(template, node.server, node.port, orig_ip, node.proto):
             print("✅ 家宽出口就绪,继续登录续期")
             return 0
     print("❌ 候选节点全部失败,出口未切换,停止本轮(不退回直连)")

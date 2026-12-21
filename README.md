@@ -1,6 +1,6 @@
 # OBSDNHOST 服务续期检查
 
-每 6 小时自动登录 OBSDNHOST,打开免费服务页检查续期窗口:
+每 4 小时(:50 UTC)自动登录 OBSDNHOST,打开免费服务页检查续期窗口:
 窗口开启且有 Renew 按钮时点击续期(金额大于 0 时立刻停下,绝不付款),
 续期后核对到期时间是否顺延,顺延了才算成功。
 
@@ -9,8 +9,10 @@
 登录页的人机验证对机房出口很不友好,直连基本过不去,
 所以每轮先换家宽出口再登录,分三步:
 
-1. `route_up.py` 拉家宽名单(纯净度 80 以上的 TCP 节点),
-   先并发 TCP 探活预筛,只对可达的逐台用官方客户端建 tun 全局路由,最多试 5 台;
+1. `route_up.py` 拉家宽名单:优先走 Secret `HOMEIP_URL` 指向的带钥匙 txt
+   名单(IP:PORT 协议 国家 purity,TCP 优先、纯净度降序、国家 JP>KR>TH>VN),
+   未设置时回退无钥匙 yaml 名单;先并发 TCP 探活预筛(UDP 不测、留作兜底),
+   只对可达的逐台用官方客户端建 tun 全局路由,最多试 8 台;
    验证出口 IP 真的变了才算通,全部失败就停下报错,
    不退回直连白跑。名单里排第一的节点可能是假活,
    所以必须逐台试、逐台验出口。
@@ -24,6 +26,7 @@
 
 - `OBSD_EMAIL`(必填):OBSDNHOST 登录邮箱
 - `OBSD_PASSWORD`(必填):OBSDNHOST 登录密码
+- `HOMEIP_URL`(实际运行必填):带钥匙 txt 名单链接;未填时回退无钥匙 yaml 名单
 - `TG_BOT_TOKEN`(可选):Telegram 通知机器人 Token,和下面一项一起填才生效
 - `TG_CHAT_ID`(可选):接收通知的 Telegram Chat ID
 
@@ -32,7 +35,7 @@
 
 ## 运行方式
 
-- 定时:每 6 小时自动跑一轮,靠续期窗口蹲点,窗口没开时只检查不续期。
+- 定时:GitHub schedule 每 4 小时 :50(UTC)为主力;`worker/` 里的 Cloudflare Worker 错开 1 小时兜底触发同一工作流(需另行部署并给 Worker 配 `GITHUB_TOKEN` Secret)。窗口没开时只检查不续期。
 - 手动:仓库 Actions 页选 "Service check" 工作流,点 "Run workflow"。
 
 ## 日志含义
