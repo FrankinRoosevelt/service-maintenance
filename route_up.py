@@ -15,6 +15,8 @@ import argparse
 import os
 import re
 import signal
+import socket
+from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import sys
 import time
@@ -25,7 +27,7 @@ TEMPLATE_URL = "https://cleanip.15yu.kdns.fr/homeip.ovpn?proto=tcp&p=80"
 IP_URL = "https://api.ipify.org"
 AUTH_USER = "vpn"
 AUTH_PASS = "vpn"
-MAX_NODES = 3
+MAX_NODES = 5
 WAIT_SECS = 45
 CONF_PATH = "/tmp/route-client.conf"
 AUTH_PATH = "/tmp/route-auth.txt"
@@ -85,6 +87,26 @@ def parse_nodes(yaml_text: str):
                 nodes.append(node)
             server = None
     return nodes
+
+
+def tcp_alive(node) -> bool:
+    server, port = node
+    try:
+        with socket.create_connection((server, port), timeout=2):
+            return True
+    except OSError:
+        return False
+
+
+def prescreen(nodes):
+    """并发 TCP 探活预筛,保持名单原顺序(已按纯净度排)。"""
+    if not nodes:
+        return []
+    with ThreadPoolExecutor(max_workers=min(16, len(nodes))) as pool:
+        alive = list(pool.map(tcp_alive, nodes))
+    passed = [n for n, ok in zip(nodes, alive) if ok]
+    print(f"🔎 TCP 预筛:{len(passed)}/{len(nodes)} 台可达")
+    return passed
 
 
 def parse_template_remote(conf_text: str):
@@ -196,11 +218,17 @@ def main() -> int:
     if not nodes:
         print("❌ 没有可用的家宽节点")
         return 1
-    nodes = nodes[:MAX_NODES]
+    nodes = prescreen(nodes)[:MAX_NODES]
+    if not nodes and not args.dry_run:
+        print("❌ 预筛后没有可达的家宽节点,停止本轮(不退回直连)")
+        return 1
     print(f"📋 候选节点 {len(nodes)} 台:"
           + ", ".join(f"{mask_ip(s)}:{p}" for s, p in nodes))
 
     if args.dry_run:
+        if not nodes:
+            print("🔎 dry-run:预筛无可达节点,真实运行会在此退出 1")
+            return 0
         server, port = nodes[0]
         conf = build_config(template, server, port)
         print("🔎 dry-run:将写入的配置关键行:")

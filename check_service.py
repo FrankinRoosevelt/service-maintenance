@@ -47,8 +47,14 @@ def send_telegram_message(message: str):
         import requests
 
         url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
-        requests.post(url, json={"chat_id": TG_CHAT_ID, "text": message}, timeout=10)
-        print("✅ Telegram 通知已发送")
+        resp = requests.post(url, json={"chat_id": TG_CHAT_ID, "text": message}, timeout=10)
+        if resp.ok:
+            # 写通知标记,工作流兜底步骤看到标记就不再补发
+            with open("/tmp/tg_notified", "w") as f:
+                f.write("1")
+            print("✅ Telegram 通知已发送")
+        else:
+            print(f"⚠️ Telegram 发送失败: HTTP {resp.status_code}")
     except Exception as e:
         print(f"⚠️ Telegram 发送失败: {type(e).__name__}")
 
