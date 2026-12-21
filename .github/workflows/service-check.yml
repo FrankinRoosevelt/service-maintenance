@@ -3,7 +3,7 @@ name: Service check
 on:
   workflow_dispatch:
   schedule:
-    - cron: "47 */6 * * *"
+    - cron: "50 */4 * * *"
 
 concurrency:
   group: service-check
@@ -27,7 +27,9 @@ jobs:
       - name: Install dependencies
         run: pip install seleniumbase requests
       - name: Prepare home route
-        run: sudo python3 route_up.py
+        env:
+          HOMEIP_URL: ${{ secrets.HOMEIP_URL }}
+        run: sudo -E python3 route_up.py
       - name: Run service check
         env:
           OBSD_EMAIL: ${{ secrets.OBSD_EMAIL }}
