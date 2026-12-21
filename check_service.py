@@ -142,8 +142,11 @@ function boxFromTokenInput() {
 }
 var hit = findWidget(document) || boxFromTokenInput();
 if (!hit) return null;
+hit.scrollIntoView({block: 'center'});
 var hr = hit.getBoundingClientRect();
-return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2),
+        w: Math.round(hr.width), h: Math.round(hr.height),
+        iw: window.innerWidth, ih: window.innerHeight};
 """
 
 
@@ -172,7 +175,8 @@ def click_turnstile(sb) -> bool:
     if coords:
         try:
             if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
-                print(f"🖱️ 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
+                print(f"🖱️ 坐标点击 Turnstile ({coords['cx']},{coords['cy']}) "
+                      f"框 {coords.get('w')}x{coords.get('h')} 窗口 {coords.get('iw')}x{coords.get('ih')}")
                 sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
                 return True
         except Exception as e:
@@ -362,6 +366,13 @@ def main():
 
     headless = os.environ.get("HEADLESS", "false").lower() == "true"
     with SB(uc=True, headless=headless, locale_code="en-US") as sb:
+        # 固定窗口 1920x1080:GitHub 虚拟机屏幕与本地不同,
+        # 坐标点击必须在已知尺寸下算,不能靠默认窗口猜
+        try:
+            sb.set_window_size(1920, 1080)
+        except Exception:
+            pass
+        print("🖥️ 窗口尺寸: " + str(js(sb, "return window.innerWidth + 'x' + window.innerHeight", "?")))
         # ---- 登录(单轮只试 1 次,悠着点) ----
         print(f"🌐 打开登录页 {BASE_URL}/login")
         try:
