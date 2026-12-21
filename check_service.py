@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""OBSDNHOST 免费服务自动续期检查。
+
+登录后打开服务页读取到期时间:
+- 续期窗口未开启(没有 Renew 按钮)时打印阶段结论并退出 0,
+  这只说明本轮无需续期,不等于续期成功。
+- 有 Renew 按钮时点击续期;确认环节先检查页面金额,
+  出现大于 0 的金额立刻停下报错,绝不付款。
+- 续期后重新读取到期时间,与点击前比较,顺延了才报成功。
+
+凭据只从环境变量读取:OBSD_EMAIL / OBSD_PASSWORD 必填,
+TG_BOT_TOKEN / TG_CHAT_ID 可选(Telegram 通知)。
+日志与通知只显示打码邮箱,绝不打印密码。
+"""
+
+import os
+import re
+import sys
+import time
+import random
+from datetime import datetime
+
+EMAIL = os.environ.get("OBSD_EMAIL") or ""
+PASSWORD = os.environ.get("OBSD_PASSWORD") or ""
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""
+TG_CHAT_ID = os.environ.get("TG_CHAT_ID") or ""
+
+BASE_URL = "https://obsdnhost.com"
+SERVICE_PATH = "/services/234"
+
+
+def masked_email() -> str:
+    if "@" in EMAIL:
+        name, domain = EMAIL.split("@", 1)
+        if len(name) > 4:
+            return f"{name[:2]}****{name[-2:]}@{domain}"
+        return f"{name[:1]}****@{domain}"
+    return "****"
+
+
+def send_telegram_message(message: str):
+    if not TG_BOT_TOKEN or not TG_CHAT_ID:
+        print("ℹ️ Telegram 未配置,跳过通知")
+        return
+    try:
+        import requests
+
+        url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+        requests.post(url, json={"chat_id": TG_CHAT_ID, "text": message}, timeout=10)
+        print("✅ Telegram 通知已发送")
+    except Exception as e:
+        print(f"⚠️ Telegram 发送失败: {type(e).__name__}")
+
+
+def format_notification(status: str, extra: str = "", expiry: str = "") -> str:
+    local_time = time.gmtime(time.time() + 8 * 3600)
+    now = time.strftime("%Y-%m-%d %H:%M:%S", local_time)
+    lines = [
+        "🖥️ OBSDNHOST 续期通知",
+        "",
+        status,
+        f"👤 登录账户: {masked_email()}",
+    ]
+    if expiry:
+        lines.append(f"📅 到期时间: {expiry}")
+    if extra:
+        lines.append(extra)
+    lines.append(f"⏱️ 检查时间: {now} (新加坡)")
+    return "\n".join(lines)
+
+
+def fail(status: str, detail: str = "", expiry: str = ""):
+    print(f"❌ {status}" + (f": {detail}" if detail else ""))
+    send_telegram_message(format_notification(f"❌ {status}", extra=detail, expiry=expiry))
+    sys.exit(1)
+
+
+# ---------- 基础工具 ----------
+def js(sb, script, default=None, errors=None):
+    try:
+        result = sb.execute_script(script)
+        return default if result is None else result
+    except Exception as e:
+        if errors is not None:
+            errors.append(f"execute_script: {type(e).__name__}: {e}")
+        try:
+            result = sb.cdp.evaluate("(function(){ " + script + " })()")
+            return default if result is None else result
+        except Exception as e2:
+            if errors is not None:
+                errors.append(f"cdp.evaluate: {type(e2).__name__}: {e2}")
+            return default
+
+
+# ---------- Turnstile ----------
+TURNSTILE_TOKEN_JS = """
+try { if (window.turnstile && window.turnstile.getResponse) {
+        var t = window.turnstile.getResponse(); if (t) return t; } } catch (e) {}
+var el = document.querySelector('input[name="cf-turnstile-response"]');
+return el ? (el.value || '') : '';
+"""
+
+TURNSTILE_EXISTS_JS = """
+return document.querySelector(
+    'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
+) !== null;
+"""
+
+TS_COORDS_JS = """
+function findWidget(root) {
+    var els = root.querySelectorAll(
+        'iframe[src*="challenges.cloudflare.com"], .cf-turnstile, [id*="cf-chl"]');
+    for (var i = 0; i < els.length; i++) {
+        var r = els[i].getBoundingClientRect();
+        if (r.width > 50 && r.height > 20) return els[i];
+    }
+    var all = root.querySelectorAll('*');
+    for (var j = 0; j < all.length; j++) {
+        if (all[j].shadowRoot) {
+            var f = findWidget(all[j].shadowRoot);
+            if (f) return f;
+        }
+    }
+    return null;
+}
+function boxFromTokenInput() {
+    var el = document.querySelector('input[name="cf-turnstile-response"]');
+    var cur = el ? el.parentElement : null;
+    for (var k = 0; k < 6 && cur; k++) {
+        var r = cur.getBoundingClientRect();
+        if (r.width > 100 && r.width < 600 && r.height > 30 && r.height < 140) return cur;
+        cur = cur.parentElement;
+    }
+    return null;
+}
+var hit = findWidget(document) || boxFromTokenInput();
+if (!hit) return null;
+var hr = hit.getBoundingClientRect();
+return {cx: Math.round(hr.x + 30), cy: Math.round(hr.y + hr.height / 2)};
+"""
+
+
+def wait_turnstile_present(sb, timeout=12):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if js(sb, TURNSTILE_EXISTS_JS, False):
+            return True
+        time.sleep(1)
+    return False
+
+
+def turnstile_token(sb) -> str:
+    token = js(sb, TURNSTILE_TOKEN_JS, "")
+    return token if isinstance(token, str) else ""
+
+
+def click_turnstile(sb) -> bool:
+    coords = None
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        coords = js(sb, TS_COORDS_JS, None)
+        if coords:
+            break
+        time.sleep(1)
+    if coords:
+        try:
+            if hasattr(sb, "cdp") and hasattr(sb.cdp, "gui_click_x_y"):
+                print(f"🖱️ 坐标点击 Turnstile ({coords['cx']},{coords['cy']})")
+                sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
+                return True
+        except Exception as e:
+            print(f"⚠️ 坐标点击失败: {type(e).__name__}")
+    try:
+        if hasattr(sb, "cdp") and hasattr(sb.cdp, "click_captcha"):
+            print("🖱️ 兜底调用 cdp 点击验证框 ...")
+            sb.cdp.click_captcha()
+            return True
+    except Exception as e:
+        print(f"⚠️ click_captcha 出错: {type(e).__name__}")
+    return False
+
+
+def solve_turnstile(sb, timeout=90, first_wait=8) -> bool:
+    if turnstile_token(sb):
+        return True
+    deadline = time.time() + timeout
+    next_click = time.time() + first_wait
+    clicks = 0
+    while time.time() < deadline:
+        if turnstile_token(sb):
+            print("✅ Turnstile 已通过(已获取 token)")
+            return True
+        if time.time() >= next_click:
+            clicks += 1
+            print(f"🖱️ 第 {clicks} 次点击 Turnstile 验证框...")
+            click_turnstile(sb)
+            next_click = time.time() + 10 + random.uniform(0, 3)
+        time.sleep(2)
+    ok = bool(turnstile_token(sb))
+    print(f"{'✅' if ok else '❌'} Turnstile {'已通过' if ok else '未通过'}")
+    return ok
+
+
+def handle_turnstile_if_present(sb) -> bool:
+    """页面有 Turnstile 就处理;没有视为无需验证。返回是否拿到 token。"""
+    if not wait_turnstile_present(sb):
+        print("ℹ️ 未检测到 Turnstile")
+        return True
+    print("🛡️ 处理 Turnstile 验证...")
+    if solve_turnstile(sb):
+        return True
+    print("⚠️ Turnstile 未通过,尝试兜底点击...")
+    try:
+        sb.cdp.click_captcha()
+        sb.sleep(4)
+    except Exception as e:
+        print(f"⚠️ 兜底点击失败: {type(e).__name__}")
+    return bool(turnstile_token(sb))
+
+
+# ---------- 页面解析 ----------
+# 例:Expires on Dec 24, 2026 20:25 (5 days from now)
+#     You can renew from Dec 21, 2026 20:25
+DATE_TIME_RE = r"([A-Za-z]{3,9}\s+\d{1,2},\s*\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)"
+
+
+def parse_page_times(page_text: str):
+    expiry_raw = ""
+    renew_from_raw = ""
+    m = re.search(r"[Ee]xpires\s+on\s+" + DATE_TIME_RE, page_text)
+    if m:
+        expiry_raw = m.group(1).strip()
+    m = re.search(r"[Yy]ou can renew from\s+" + DATE_TIME_RE, page_text)
+    if m:
+        renew_from_raw = m.group(1).strip()
+    return expiry_raw, renew_from_raw
+
+
+def parse_datetime(raw: str):
+    if not raw:
+        return None
+    cleaned = re.sub(r"\s+", " ", raw).strip()
+    for fmt in ("%b %d, %Y %H:%M", "%B %d, %Y %H:%M", "%b %d, %Y", "%B %d, %Y"):
+        try:
+            return datetime.strptime(cleaned, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+AMOUNT_RE = re.compile(r"(?:₹|Rs\.?|\$|USD|INR)\s*([0-9][0-9,]*(?:\.[0-9]+)?)")
+
+
+def find_positive_amount(page_text: str):
+    """返回页面上第一个大于 0 的金额原文,没有则返回空串。"""
+    for m in AMOUNT_RE.finditer(page_text):
+        try:
+            value = float(m.group(1).replace(",", ""))
+        except ValueError:
+            continue
+        if value > 0:
+            return m.group(0)
+    return ""
+
+
+# 找可见可点的按钮类元素并点击第一个文字匹配的;返回被点按钮文字,没找到返回空串
+CLICK_BUTTON_JS = """
+var pattern = new RegExp(arguments[0], 'i');
+var els = document.querySelectorAll(
+    'button, a, [role="button"], input[type="submit"], input[type="button"]');
+for (var i = 0; i < els.length; i++) {
+    var el = els[i];
+    var text = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
+    if (!pattern.test(text)) continue;
+    var r = el.getBoundingClientRect();
+    var style = window.getComputedStyle(el);
+    if (r.width === 0 || r.height === 0) continue;
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+    el.scrollIntoView({block: 'center'});
+    el.click();
+    return text;
+}
+return '';
+"""
+
+FIND_BUTTON_JS = """
+var pattern = new RegExp(arguments[0], 'i');
+var els = document.querySelectorAll(
+    'button, a, [role="button"], input[type="submit"], input[type="button"]');
+for (var i = 0; i < els.length; i++) {
+    var el = els[i];
+    var text = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
+    if (!pattern.test(text)) continue;
+    var r = el.getBoundingClientRect();
+    var style = window.getComputedStyle(el);
+    if (r.width === 0 || r.height === 0) continue;
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+    return text;
+}
+return '';
+"""
+
+
+def click_button_matching(sb, pattern: str) -> str:
+    try:
+        result = sb.execute_script(CLICK_BUTTON_JS, pattern)
+    except Exception:
+        result = ""
+    return result.strip() if isinstance(result, str) else ""
+
+
+def find_button_matching(sb, pattern: str) -> str:
+    try:
+        result = sb.execute_script(FIND_BUTTON_JS, pattern)
+    except Exception:
+        result = ""
+    return result.strip() if isinstance(result, str) else ""
+
+
+def page_text(sb) -> str:
+    try:
+        return sb.get_page_text()
+    except Exception:
+        try:
+            return sb.get_page_source()
+        except Exception:
+            return ""
+
+
+def open_service_page(sb):
+    sb.open(BASE_URL + SERVICE_PATH)
+    sb.wait_for_ready_state_complete()
+    sb.sleep(3)
+
+
+def main():
+    print("#" * 25)
+    print("   OBSDNHOST 自动续期检查")
+    print("#" * 25)
+
+    if not EMAIL or not PASSWORD:
+        missing = []
+        if not EMAIL:
+            missing.append("OBSD_EMAIL")
+        if not PASSWORD:
+            missing.append("OBSD_PASSWORD")
+        print(f"❌ 缺少必填环境变量: {', '.join(missing)},脚本终止。")
+        sys.exit(1)
+
+    print(f"👤 登录账户: {masked_email()}")
+
+    from seleniumbase import SB
+
+    headless = os.environ.get("HEADLESS", "false").lower() == "true"
+    with SB(uc=True, headless=headless, locale_code="en-US") as sb:
+        # ---- 登录(单轮只试 1 次,悠着点) ----
+        print(f"🌐 打开登录页 {BASE_URL}/login")
+        try:
+            sb.open(BASE_URL + "/login")
+            sb.wait_for_ready_state_complete()
+            sb.sleep(3)
+            print("📧 填写邮箱...")
+            sb.input('input[type="email"], input[name="email"]', EMAIL)
+            sb.sleep(1)
+            print("🔑 填写密码...")
+            sb.input('input[type="password"]', PASSWORD)
+            sb.sleep(2)
+        except Exception as e:
+            fail("登录失败", f"打开登录页或填写表单异常: {type(e).__name__}")
+
+        if not handle_turnstile_if_present(sb):
+            # 没拿到 token 不提交登录,提交了只会被退回登录页
+            fail("Turnstile 验证失败", "未拿到验证 token,未提交登录")
+
+        try:
+            clicked = click_button_matching(sb, r"sign\s*in|log\s*in|login")
+            if not clicked:
+                sb.click('button[type="submit"]')
+                clicked = "submit"
+            print(f"🖱️ 提交登录: {clicked}")
+            sb.sleep(6)
+            sb.wait_for_ready_state_complete()
+        except Exception as e:
+            fail("登录失败", f"提交登录异常: {type(e).__name__}")
+
+        # ---- 打开服务页确认登录成功 ----
+        open_service_page(sb)
+        current_url = sb.get_current_url()
+        text = page_text(sb)
+        print(f"📝 当前URL: {current_url}")
+        if "/login" in current_url or not ("Pico-Free-Tier" in text or "Renewal" in text):
+            fail("登录失败", "登录后未到达服务页,可能密码错误或被验证拦下")
+        print("✅ 登录成功,已到达服务页")
+
+        expiry_raw, renew_from_raw = parse_page_times(text)
+        if expiry_raw:
+            print(f"📅 到期时间原文: Expires on {expiry_raw}")
+        else:
+            print("⚠️ 未能解析到期时间原文")
+        if renew_from_raw:
+            print(f"🕐 可续期时间原文: You can renew from {renew_from_raw}")
+
+        # ---- 找续期按钮 ----
+        renew_text = find_button_matching(sb, r"renew")
+        if not renew_text:
+            print("⏳ 续期窗口未开启:服务页上没有 Renew 按钮,本轮无需续期。")
+            print("ℹ️ 阶段结论:窗口未开启不等于续期成功,等窗口开启后再续。")
+            print("🏁 脚本执行完毕")
+            return
+
+        print(f"✅ 续期按钮可用: '{renew_text}',开始续期...")
+        expiry_before = parse_datetime(expiry_raw)
+
+        clicked = click_button_matching(sb, r"renew")
+        if not clicked:
+            fail("续期失败", "续期按钮点击失败", expiry=expiry_raw)
+        print(f"🖱️ 已点击续期按钮: {clicked}")
+        sb.sleep(5)
+        sb.wait_for_ready_state_complete()
+
+        # ---- 处理确认弹窗 / 账单页 ----
+        # 逐个点 Confirm/Continue/Checkout 类按钮;点之前先查金额,
+        # 出现大于 0 的金额立刻停下,绝不付款。
+        confirm_pattern = r"confirm|continue|checkout|complete\s+order|place\s+order|proceed"
+        for step in range(1, 7):
+            text = page_text(sb)
+            amount = find_positive_amount(text)
+            if amount:
+                fail("续期已停下", f"页面出现大于 0 的金额({amount}),未付款,请主人手动确认",
+                     expiry=expiry_raw)
+
+            if wait_turnstile_present(sb, timeout=3) and not turnstile_token(sb):
+                if not handle_turnstile_if_present(sb):
+                    fail("续期失败", "续期环节 Turnstile 验证未通过", expiry=expiry_raw)
+
+            confirm_text = find_button_matching(sb, confirm_pattern)
+            if not confirm_text:
+                print(f"ℹ️ 第 {step} 步:没有更多确认按钮,进入结果核对")
+                break
+            clicked = click_button_matching(sb, confirm_pattern)
+            print(f"🖱️ 第 {step} 步点击确认按钮: {clicked}")
+            sb.sleep(5)
+            sb.wait_for_ready_state_complete()
+
+        # ---- 核对到期时间是否顺延 ----
+        open_service_page(sb)
+        text = page_text(sb)
+        new_expiry_raw, new_renew_from_raw = parse_page_times(text)
+        if new_expiry_raw:
+            print(f"📅 续期后到期时间原文: Expires on {new_expiry_raw}")
+        if new_renew_from_raw:
+            print(f"🕐 续期后可续期时间原文: You can renew from {new_renew_from_raw}")
+
+        expiry_after = parse_datetime(new_expiry_raw)
+        extended = False
+        if expiry_before and expiry_after:
+            extended = expiry_after > expiry_before
+        elif new_expiry_raw and expiry_raw:
+            extended = new_expiry_raw != expiry_raw
+
+        if extended:
+            print(f"✅ 续期成功,到期时间已顺延: {expiry_raw} -> {new_expiry_raw}")
+            send_telegram_message(
+                format_notification("✅ 续期成功", expiry=new_expiry_raw)
+            )
+        else:
+            fail("续期未成功", "点击续期后到期时间未顺延,请登录后台检查",
+                 expiry=new_expiry_raw or expiry_raw)
+
+        print("🏁 脚本执行完毕")
+
+
+if __name__ == "__main__":
+    main()
