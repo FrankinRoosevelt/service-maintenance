@@ -296,14 +296,20 @@ AMOUNT_RE = re.compile(r"(?:₹|Rs\.?|\$|USD|INR)\s*([0-9][0-9,]*(?:\.[0-9]+)?)"
 
 
 def find_positive_amount(page_text: str):
-    """返回页面上第一个大于 0 的金额原文,没有则返回空串。"""
-    for m in AMOUNT_RE.finditer(page_text):
-        try:
-            value = float(m.group(1).replace(",", ""))
-        except ValueError:
+    """只认应付类金额:同一行带 total/due/pay/invoice/checkout
+    且大于 0。页面别处挂的套餐价(如 $0.49 升级广告)不算,
+    实测曾因此误停续期。"""
+    for line in page_text.splitlines():
+        if not re.search(r"total|due|pay|invoice|checkout|amount",
+                         line, re.I):
             continue
-        if value > 0:
-            return m.group(0)
+        for m in AMOUNT_RE.finditer(line):
+            try:
+                value = float(m.group(1).replace(",", ""))
+            except ValueError:
+                continue
+            if value > 0:
+                return m.group(0) + " | " + line.strip()[:80]
     return ""
 
 
