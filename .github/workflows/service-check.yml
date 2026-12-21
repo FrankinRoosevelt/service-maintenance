@@ -3,6 +3,8 @@ name: Service check
 on:
   workflow_dispatch:
   schedule:
+    # 主力定时:每 4 小时 :50(UTC),落在名单探针 :44 测完、:46 发布之后;
+    # Cloudflare Worker 只是错开 1 小时的兜底触发(见 worker/)
     - cron: "50 */4 * * *"
 
 concurrency:
@@ -16,27 +18,51 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
       - name: Install system packages
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq openvpn xvfb
+
       - name: Install dependencies
         run: pip install seleniumbase requests
-      - name: Prepare home route
+
+      # 切家宽出口 -> 登录续期;登录验证被拦就换下一台节点重试,
+      # 最多试 3 台。不退回直连(直连过不了验证)
+      - name: Route and service check
         env:
           HOMEIP_URL: ${{ secrets.HOMEIP_URL }}
-        run: sudo HOMEIP_URL="$HOMEIP_URL" python3 route_up.py
-      - name: Run service check
-        env:
           OBSD_EMAIL: ${{ secrets.OBSD_EMAIL }}
           OBSD_PASSWORD: ${{ secrets.OBSD_PASSWORD }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-        run: xvfb-run -a -s "-screen 0 1920x1080x24" python check_service.py
+        run: |
+          for skip in 0 1 2; do
+            echo "===== 第 $((skip+1)) 台节点尝试 (skip=$skip) ====="
+            if ! sudo HOMEIP_URL="$HOMEIP_URL" ROUTE_SKIP=$skip python3 route_up.py; then
+              echo "隧道没建起来,换下一台"
+              continue
+            fi
+            if xvfb-run -a -s "-screen 0 1920x1080x24" python check_service.py; then
+              echo "✅ 本台完成"
+              exit 0
+            fi
+            echo "本台未完成,清理隧道换下一台"
+            if [ -f /tmp/route.pid ]; then
+              sudo kill "$(cat /tmp/route.pid)" || true
+              sleep 5
+            fi
+          done
+          echo "❌ 3 台节点都未完成"
+          exit 1
+
+      # 脚本没发通知就失败了(例如隧道没建起来、脚本崩溃)时兜底补发,
+      # 避免失败了却没人知道;脚本已通知过会写 /tmp/tg_notified 标记
       - name: Fallback failure notice
         if: always() && failure()
         env:
@@ -44,11 +70,15 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
           if [ ! -f /tmp/tg_notified ] && [ -n "$TG_BOT_TOKEN" ] && [ -n "$TG_CHAT_ID" ]; then
-            curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" -d "chat_id=${TG_CHAT_ID}" --data-urlencode "text=OBSDNHOST renew check failed, see GitHub Actions log" > /dev/null || true
-            echo "fallback notice sent"
+            curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendMessage" \
+              -d "chat_id=${TG_CHAT_ID}" \
+              --data-urlencode "text=❌ OBSDNHOST 续期检查未完成,请看 GitHub Actions 日志" \
+              > /dev/null || true
+            echo "已补发失败通知"
           else
-            echo "no fallback notice needed"
+            echo "无需补发通知"
           fi
+
       - name: Clean up route
         if: always()
         run: |
