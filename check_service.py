@@ -488,12 +488,44 @@ def main():
                 print(f"🛡️ 第 {attempt} 次处理 Renewal 卡片 Turnstile...")
                 handle_turnstile_if_present(sb)
             # 真鼠标点击优先:实测 text/JS 点击能命中但不提交续期,
-            # 手动真点击 Renew 后直接续期成功(无确认弹窗)
-            try:
-                sb.cdp.gui_click_element('button:contains("Renew")')
-                clicked = "Renew(gui)"
-            except Exception:
-                clicked = ""
+            # 手动真点击 Renew 后直接续期成功(无确认弹窗)。
+            # gui_click_element 的 contains 是子串匹配,可能点偏;
+            # 改为 JS 精确找文字为 Renew 的按钮、滚动居中后按
+            # 中心坐标真鼠标点击,并把坐标/token/按钮状态打日志
+            print(f"ℹ️ 点击前卡片 token 长度: {len(turnstile_token(sb))}")
+            coords = js(sb, """
+var els = document.querySelectorAll('button');
+for (var i = 0; i < els.length; i++) {
+    var t = (els[i].innerText || '').trim();
+    if (t !== 'Renew') continue;
+    els[i].scrollIntoView({block: 'center'});
+    var r = els[i].getBoundingClientRect();
+    return {cx: Math.round(r.x + r.width / 2),
+            cy: Math.round(r.y + r.height / 2),
+            w: Math.round(r.width), h: Math.round(r.height),
+            disabled: !!els[i].disabled,
+            iw: window.innerWidth, ih: window.innerHeight};
+}
+return null;
+""", None)
+            if coords:
+                print(f"🖱️ Renew 按钮中心 ({coords['cx']},{coords['cy']}) "
+                      f"尺寸 {coords['w']}x{coords['h']} "
+                      f"disabled={coords['disabled']} "
+                      f"窗口 {coords['iw']}x{coords['ih']}")
+                try:
+                    sb.sleep(1)
+                    sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
+                    clicked = "Renew(gui-xy)"
+                except Exception as e:
+                    print(f"⚠️ 坐标真点击失败: {type(e).__name__}")
+                    clicked = ""
+            if not clicked:
+                try:
+                    sb.uc_click('button:contains("Renew")')
+                    clicked = "Renew(uc)"
+                except Exception:
+                    clicked = ""
             if not clicked:
                 clicked = click_button_matching(sb, r"^renew$")
             if not clicked:
@@ -538,6 +570,11 @@ return '';
         print(f"🖱️ 已点击续期按钮: {clicked}")
         sb.sleep(5)
         sb.wait_for_ready_state_complete()
+        # 点击后页面反馈原文(成功/报错提示),便于定位没提交原因
+        for line in page_text(sb).splitlines():
+            if re.search(r"renew|success|error|verif|fail|invalid",
+                         line, re.I) and line.strip():
+                print(f"📄 点击后页面: {line.strip()[:120]}")
 
         # ---- 处理确认弹窗 / 账单页 ----
         # 逐个点 Confirm/Continue/Checkout 类按钮;点之前先查应付
