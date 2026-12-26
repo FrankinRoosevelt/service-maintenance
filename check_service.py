@@ -370,13 +370,15 @@ def find_button_matching(sb, pattern: str) -> str:
 
 
 def page_text(sb) -> str:
+    # 用 innerText 取可见文字;get_page_text 实测会退回整页源码,
+    # 日志里全是脚本样式、看不到成功/报错提示原文
+    text = js(sb, "return document.body ? document.body.innerText : ''", "")
+    if isinstance(text, str) and text.strip():
+        return text
     try:
         return sb.get_page_text()
     except Exception:
-        try:
-            return sb.get_page_source()
-        except Exception:
-            return ""
+        return ""
 
 
 def open_service_page(sb):
@@ -484,9 +486,32 @@ def main():
         # 循环:过卡片验证 -> 多种方式点 -> 没点上等几秒重试
         clicked = ""
         for attempt in range(1, 7):
-            if wait_turnstile_present(sb, timeout=3) and not turnstile_token(sb):
-                print(f"🛡️ 第 {attempt} 次处理 Renewal 卡片 Turnstile...")
+            # 实测运行 #38:点击前卡片 token 长度为 0 就点了 Renew,
+            # 到期未顺延——卡片验证没过,点击不提交。必须先拿到
+            # token 才点;检测不到组件也直接试官方点击方法,
+            # 不能因为选择器没命中就跳过验证
+            if not turnstile_token(sb):
+                present = wait_turnstile_present(sb, timeout=10)
+                print(f"🛡️ 第 {attempt} 次处理 Renewal 卡片 Turnstile"
+                      f"(组件检测: {present})...")
                 handle_turnstile_if_present(sb)
+                if not turnstile_token(sb):
+                    for name in ("uc_gui_click_captcha", "solve_captcha"):
+                        fn = getattr(sb, name, None)
+                        if not callable(fn):
+                            continue
+                        print(f"🖱️ 卡片验证兜底尝试 {name}...")
+                        try:
+                            fn()
+                        except Exception as e:
+                            print(f"⚠️ {name} 出错: {type(e).__name__}")
+                        if _wait_token(sb, 15):
+                            break
+                print(f"ℹ️ 卡片 token 长度: {len(turnstile_token(sb))}")
+                if not turnstile_token(sb):
+                    print("⚠️ 卡片验证未拿到 token,本轮不点 Renew,重试")
+                    sb.sleep(5)
+                    continue
             # 真鼠标点击优先:实测 text/JS 点击能命中但不提交续期,
             # 手动真点击 Renew 后直接续期成功(无确认弹窗)。
             # gui_click_element 的 contains 是子串匹配,可能点偏;
