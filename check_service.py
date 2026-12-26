@@ -514,6 +514,18 @@ return false;
 """, False)
                 sb.sleep(2)
                 present = wait_turnstile_present(sb, timeout=10)
+                # 诊断:页面所有 iframe 标题/地址,定位认错时看日志
+                frames = js(sb, """
+var out = [];
+var fs = document.querySelectorAll('iframe');
+for (var i = 0; i < fs.length; i++) {
+    out.push((fs[i].title || '(无标题)') + ' | ' +
+             (fs[i].src || '').slice(0, 60));
+}
+return out;
+""", [])
+                for fr in frames or []:
+                    print(f"🖼️ iframe: {fr}")
                 print(f"🛡️ 第 {attempt} 次处理 Renewal 卡片 Turnstile"
                       f"(组件检测: {present})...")
                 handle_turnstile_if_present(sb)
