@@ -585,6 +585,12 @@ for (var i = 0; i < els.length; i++) {
 return null;
 """, None)
             if coords:
+                # 诊断:坐标点上实际是什么元素,定位错了日志能看出来
+                at_point = js(sb, f"""
+var el = document.elementFromPoint({int(coords['cx'])}, {int(coords['cy'])});
+return el ? (el.tagName + ':' + (el.innerText || '').trim().slice(0, 40)) : 'null';
+""", "")
+                print(f"🎯 坐标点上元素: {at_point}")
                 print(f"🖱️ Renew 按钮中心 ({coords['cx']},{coords['cy']}) "
                       f"尺寸 {coords['w']}x{coords['h']} "
                       f"disabled={coords['disabled']} "
@@ -644,7 +650,18 @@ return '';
         if not clicked:
             fail("续期失败", "续期按钮点击失败", expiry=expiry_raw)
         print(f"🖱️ 已点击续期按钮: {clicked}")
-        sb.sleep(5)
+        sb.sleep(8)
+        # 诊断:点击后页面所有按钮文字,看有没有确认弹窗
+        btns = js(sb, """
+var out = [];
+var els = document.querySelectorAll('button');
+for (var i = 0; i < els.length; i++) {
+    var t = (els[i].innerText || '').trim();
+    if (t) out.push(t.slice(0, 40));
+}
+return out;
+""", [])
+        print(f"🔘 点击后按钮: {btns}")
         sb.wait_for_ready_state_complete()
         # 点击后页面反馈原文(成功/报错提示),便于定位没提交原因
         for line in page_text(sb).splitlines():
