@@ -514,6 +514,23 @@ return false;
 """, False)
                 sb.sleep(2)
                 present = wait_turnstile_present(sb, timeout=10)
+                if not present:
+                    # 主人指出:不点紫色 Renew,验证框可能不弹出来。
+                    # 先点一次 Renew 触发验证框,再重新检测
+                    print("🖱️ 未检测到验证框,先点 Renew 触发...")
+                    js(sb, """
+var els = document.querySelectorAll('button');
+for (var i = 0; i < els.length; i++) {
+    if ((els[i].innerText || '').trim() === 'Renew') {
+        els[i].click();
+        return true;
+    }
+}
+return false;
+""", False)
+                    sb.sleep(3)
+                    present = wait_turnstile_present(sb, timeout=10)
+                    print(f"🛡️ 点 Renew 后组件检测: {present}")
                 # 诊断:页面所有 iframe 标题/地址,定位认错时看日志
                 frames = js(sb, """
 var out = [];
