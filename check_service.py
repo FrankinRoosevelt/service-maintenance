@@ -108,9 +108,18 @@ return el ? (el.value || '') : '';
 """
 
 TURNSTILE_EXISTS_JS = """
-return document.querySelector(
+// 实测服务页卡片验证框是 iframe,标题含 Cloudflare security
+// challenge;只按 src/class 检测会漏检(token 一直为 0)
+if (document.querySelector(
     'input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"], .cf-turnstile'
-) !== null;
+)) return true;
+var frames = document.querySelectorAll('iframe');
+for (var i = 0; i < frames.length; i++) {
+    var t = (frames[i].title || '') + ' ' +
+            (frames[i].getAttribute('aria-label') || '');
+    if (/cloudflare/i.test(t)) return true;
+}
+return false;
 """
 
 TS_COORDS_JS = """
@@ -485,12 +494,25 @@ def main():
         # 多半按钮在卡片验证通过前是禁用态,或 JS click 不触发。
         # 循环:过卡片验证 -> 多种方式点 -> 没点上等几秒重试
         clicked = ""
-        for attempt in range(1, 7):
+        for attempt in range(1, 3):
             # 实测运行 #38:点击前卡片 token 长度为 0 就点了 Renew,
             # 到期未顺延——卡片验证没过,点击不提交。必须先拿到
             # token 才点;检测不到组件也直接试官方点击方法,
             # 不能因为选择器没命中就跳过验证
             if not turnstile_token(sb):
+                # 先把 Renewal 卡片滚进视野,验证框在视野外时
+                # 组件可能不加载、官方点击也点不中
+                js(sb, """
+var els = document.querySelectorAll('button');
+for (var i = 0; i < els.length; i++) {
+    if ((els[i].innerText || '').trim() === 'Renew') {
+        els[i].scrollIntoView({block: 'center'});
+        return true;
+    }
+}
+return false;
+""", False)
+                sb.sleep(2)
                 present = wait_turnstile_present(sb, timeout=10)
                 print(f"🛡️ 第 {attempt} 次处理 Renewal 卡片 Turnstile"
                       f"(组件检测: {present})...")
