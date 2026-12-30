@@ -597,8 +597,21 @@ return el ? (el.tagName + ':' + (el.innerText || '').trim().slice(0, 40)) : 'nul
                       f"窗口 {coords['iw']}x{coords['ih']}")
                 try:
                     sb.sleep(1)
-                    sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
-                    clicked = "Renew(gui-xy)"
+                    # 实测坐标真点击点准但不提交,改 JS 精确点按钮
+                    clicked = js(sb, """
+var els = document.querySelectorAll('button');
+for (var i = 0; i < els.length; i++) {
+    if ((els[i].innerText || '').trim() === 'Renew') {
+        els[i].scrollIntoView({block: 'center'});
+        els[i].click();
+        return 'Renew(js)';
+    }
+}
+return '';
+""", "") or ""
+                    if not clicked:
+                        sb.cdp.gui_click_x_y(int(coords["cx"]), int(coords["cy"]))
+                        clicked = "Renew(gui-xy)"
                 except Exception as e:
                     print(f"⚠️ 坐标真点击失败: {type(e).__name__}")
                     clicked = ""
@@ -685,6 +698,25 @@ return out;
                 if not handle_turnstile_if_present(sb):
                     fail("续期失败", "续期环节 Turnstile 验证未通过", expiry=expiry_raw)
 
+            # 实测 #43:点 Renew 后按钮清单里有 Confirm/Cancel,
+            # 是确认弹窗;find_button_matching 没认出来。先 JS
+            # 精确点文字为 Confirm 的按钮
+            js_confirm = js(sb, """
+var els = document.querySelectorAll('button');
+for (var i = 0; i < els.length; i++) {
+    if ((els[i].innerText || '').trim() === 'Confirm') {
+        els[i].scrollIntoView({block: 'center'});
+        els[i].click();
+        return 'Confirm(js)';
+    }
+}
+return '';
+""", "") or ""
+            if js_confirm:
+                print(f"🖱️ 第 {step} 步点击确认按钮: {js_confirm}")
+                sb.sleep(8)
+                sb.wait_for_ready_state_complete()
+                continue
             confirm_text = find_button_matching(sb, confirm_pattern)
             if not confirm_text:
                 print(f"ℹ️ 第 {step} 步:没有更多确认按钮,进入结果核对")
